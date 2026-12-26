@@ -121,36 +121,39 @@ def torchvision_decoder_process(
 ):
     import torchvision
 
-    start_time = None
-    end_time = None
-    current_step = 0
+    if not 0 <= warmup_steps < max_steps:
+        msg = "Torchvision requires at least one measured step after warmup"
+        raise ValueError(msg)
 
     torchvision.set_video_backend(backend)
-    fps = 30.0
-    try:
-        for i in range(max_steps):
-            if current_step == warmup_steps:
-                start_time = time.time()
+    fps = None
+    for i in range(max_steps):
+        if i == warmup_steps:
+            start_time = time.perf_counter()
+        reader = torchvision.io.VideoReader(str(video_path), "video")
+        try:
+            if fps is None:
+                fps = reader.get_metadata()["video"]["fps"][0]
+                if not fps or fps <= 0:
+                    msg = f"Expected a positive frame rate for {video_path}"
+                    raise ValueError(msg)
             target_time_sec = i / fps
-            reader = torchvision.io.VideoReader(str(video_path), "video")
             if backend == "pyav":
                 reader.seek(target_time_sec, keyframes_only=True)
             else:
                 reader.seek(target_time_sec)
             for frame in reader:
-                current_pts = frame["pts"]
-                current_frame_idx_approx = int(current_pts * fps)
-                if current_frame_idx_approx >= i:
+                if round(frame["pts"] * fps) >= i:
                     break
+            else:
+                msg = f"Torchvision could not read frame {i} from {video_path}"
+                raise RuntimeError(msg)
+        finally:
             if backend == "pyav":
                 reader.container.close()
-            current_step += 1
-        end_time = time.time()
-    except StopIteration:
-        end_time = time.time()
 
-    elapsed_time = end_time - start_time
-    train_step = current_step - warmup_steps
+    elapsed_time = time.perf_counter() - start_time
+    train_step = max_steps - warmup_steps
     throughput = VIDEO_GOP / 2 * train_step / elapsed_time
     logger.info(
         " elapsed: %f seconds, throughput is %f",

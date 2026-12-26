@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from queue import Queue
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -50,6 +51,57 @@ def test_opencv_failed_read_does_not_report_throughput(benchmark, monkeypatch):
 def test_opencv_requires_a_measured_step(benchmark, warmup):
     with pytest.raises(ValueError, match="measured step"):
         benchmark.cv2_decoder_process(0, Path("test.mp4"), 1, warmup, Queue())
+
+
+@pytest.mark.parametrize("backend", ["pyav", "video_reader"])
+def test_torchvision_seeks_using_stream_fps(benchmark, monkeypatch, backend):
+    readers = [MagicMock(), MagicMock()]
+    for i, reader in enumerate(readers):
+        reader.get_metadata.return_value = {"video": {"fps": [24.0]}}
+        reader.__iter__.return_value = [{"pts": i / 24}]
+    torchvision = Mock()
+    torchvision.io.VideoReader.side_effect = readers
+    clock = Mock()
+    clock.perf_counter.side_effect = [1.0, 2.0]
+    monkeypatch.setattr(benchmark, "time", clock)
+    monkeypatch.setitem(sys.modules, "torchvision", torchvision)
+    results = Queue()
+
+    benchmark.torchvision_decoder_process(0, Path("test.mp4"), 2, 1, results, backend)
+
+    kwargs = {"keyframes_only": True} if backend == "pyav" else {}
+    readers[1].seek.assert_called_once_with(1 / 24, **kwargs)
+    assert results.get_nowait()["train_step"] == 1
+    if backend == "pyav":
+        for reader in readers:
+            reader.container.close.assert_called_once()
+
+
+@pytest.mark.parametrize("fps", [None, 0])
+def test_torchvision_rejects_missing_frame_rate(benchmark, monkeypatch, fps):
+    reader = MagicMock()
+    reader.get_metadata.return_value = {"video": {"fps": [fps]}}
+    torchvision = Mock()
+    torchvision.io.VideoReader.return_value = reader
+    monkeypatch.setitem(sys.modules, "torchvision", torchvision)
+
+    with pytest.raises(ValueError, match="frame rate"):
+        benchmark.torchvision_decoder_process(0, Path("test.mp4"), 1, 0, Queue())
+    reader.container.close.assert_called_once()
+
+
+def test_torchvision_rejects_exhausted_reader(benchmark, monkeypatch):
+    reader = MagicMock()
+    reader.get_metadata.return_value = {"video": {"fps": [30.0]}}
+    torchvision = Mock()
+    torchvision.io.VideoReader.return_value = reader
+    monkeypatch.setitem(sys.modules, "torchvision", torchvision)
+    results = Queue()
+
+    with pytest.raises(RuntimeError, match="frame 0"):
+        benchmark.torchvision_decoder_process(0, Path("test.mp4"), 1, 0, results)
+    reader.container.close.assert_called_once()
+    assert results.empty()
 
 
 def test_decoder_benchmark_rejects_partial_results(benchmark, monkeypatch):
